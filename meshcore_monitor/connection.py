@@ -1,10 +1,15 @@
-"""Asynchronous BLE connection, requests, queue draining, and reconnection."""
+"""Asynchronous BLE and USB/serial connection, requests, queue draining, and reconnection."""
 
 import asyncio
 import inspect
+import struct
+import threading
 import time
+from dataclasses import dataclass
 
+import serial
 from bleak import BleakClient, BleakScanner
+from serial.tools import list_ports
 
 from . import protocol
 
@@ -18,9 +23,126 @@ async def scan_devices():
     return sorted(devices, key=lambda device: (device.name or "").lower())
 
 
+@dataclass(frozen=True)
+class SerialPortDevice:
+    """A USB/serial port, exposing the same `address`/`name` attributes as a
+    scanned Bluetooth `BLEDevice` so it can be used interchangeably as a device."""
+
+    address: str
+    name: str
+
+
+async def list_serial_ports():
+    loop = asyncio.get_running_loop()
+    ports = await loop.run_in_executor(None, list_ports.comports)
+    devices = [SerialPortDevice(port.device, port.description or port.device) for port in ports]
+    return sorted(devices, key=lambda device: device.name.lower())
+
+
+# MeshCore's USB/serial companion protocol frames each command/response with a
+# marker byte and a little-endian 2-byte length, then the same payload bytes
+# exchanged unframed over the BLE RX/TX characteristics.
+_FRAME_OUT = ord(">")
+_FRAME_IN = ord("<")
+
+
+class SerialClient:
+    """Adapts a MeshCore companion's USB/serial link to the same minimal interface
+    `MeshConnection` uses for `BleakClient`: connect/start_notify/write_gatt_char/disconnect."""
+
+    def __init__(self, device, disconnected_callback, *, baudrate=115200, serial_factory=serial.Serial):
+        self.device = device
+        self.port = getattr(device, "address", device)
+        self.baudrate = baudrate
+        self.serial_factory = serial_factory
+        self.disconnected_callback = disconnected_callback
+        self.connection = None
+        self.is_connected = False
+        self._notify_callback = None
+        self._reader_thread = None
+        self._stop = threading.Event()
+        self._write_lock = threading.Lock()
+
+    async def connect(self):
+        loop = asyncio.get_running_loop()
+        try:
+            self.connection = await loop.run_in_executor(
+                None, lambda: self.serial_factory(self.port, self.baudrate, timeout=0.2)
+            )
+        except serial.SerialException as error:
+            raise OSError(str(error)) from error
+        self.is_connected = True
+        self._stop.clear()
+        self._reader_thread = threading.Thread(target=self._read_loop, daemon=True)
+        self._reader_thread.start()
+
+    async def start_notify(self, _uuid, callback):
+        self._notify_callback = callback
+
+    async def write_gatt_char(self, _uuid, data, response=True):
+        frame = bytes([_FRAME_OUT]) + struct.pack("<H", len(data)) + data
+        loop = asyncio.get_running_loop()
+        try:
+            await loop.run_in_executor(None, self._write, frame)
+        except (serial.SerialException, OSError) as error:
+            self._fail()
+            raise OSError(str(error)) from error
+
+    def _write(self, frame):
+        with self._write_lock:
+            self.connection.write(frame)
+
+    async def disconnect(self):
+        self._stop.set()
+        self.is_connected = False
+        if self.connection is not None:
+            try:
+                self.connection.close()
+            except serial.SerialException:
+                pass
+        if self._reader_thread is not None:
+            await asyncio.get_running_loop().run_in_executor(None, self._reader_thread.join, 2)
+            self._reader_thread = None
+        self.connection = None
+
+    def _fail(self):
+        if not self.is_connected or self._stop.is_set():
+            return
+        self.is_connected = False
+        self.disconnected_callback(self)
+
+    def _read_loop(self):
+        buffer = bytearray()
+        while not self._stop.is_set():
+            try:
+                chunk = self.connection.read(4096)
+            except (serial.SerialException, OSError):
+                self._fail()
+                return
+            if not chunk:
+                continue
+            buffer.extend(chunk)
+            while True:
+                if len(buffer) < 3:
+                    break
+                if buffer[0] != _FRAME_IN:
+                    marker = buffer.find(bytes([_FRAME_IN]), 1)
+                    del buffer[: marker if marker != -1 else len(buffer)]
+                    if not buffer:
+                        break
+                    continue
+                length = int.from_bytes(buffer[1:3], "little")
+                if len(buffer) < 3 + length:
+                    break
+                payload = bytes(buffer[3:3 + length])
+                del buffer[: 3 + length]
+                if self._notify_callback is not None:
+                    self._notify_callback(None, payload)
+
+
 class MeshConnection:
     def __init__(self, device, on_packet, on_status, on_error, *, client_factory=BleakClient,
-                 timeout=5, poll_interval=30, retry_delay=1, max_retries=5):
+                 timeout=5, poll_interval=30, retry_delay=1, max_retry_delay=300):
         self.device = device
         self.on_packet = on_packet
         self.on_status = on_status
@@ -29,7 +151,7 @@ class MeshConnection:
         self.timeout = timeout
         self.poll_interval = poll_interval
         self.retry_delay = retry_delay
-        self.max_retries = max_retries
+        self.max_retry_delay = max_retry_delay
         self.client = None
         self.pending = None
         self.expected = ()
@@ -257,10 +379,9 @@ class MeshConnection:
                         await client.disconnect()
                     self.client = None
                 retries += 1
-                if retries > self.max_retries:
-                    raise ConnectionError(f"Could not reconnect after {self.max_retries} attempts.")
-                self.on_status("connecting", f"Device disconnected. Reconnecting ({retries}/{self.max_retries})...")
-                await asyncio.sleep(self.retry_delay * (2 ** (retries - 1)))
+                delay = min(self.retry_delay * (2 ** (retries - 1)), self.max_retry_delay)
+                self.on_status("connecting", f"Device disconnected. Reconnecting (attempt {retries})...")
+                await asyncio.sleep(delay)
         except asyncio.CancelledError:
             pass
         except Exception as error:

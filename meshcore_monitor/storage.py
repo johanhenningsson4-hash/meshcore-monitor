@@ -133,6 +133,33 @@ def save_names(path, names):
     _write_json(path, names)
 
 
+TRANSPORTS = ("ble", "serial")
+
+
+def load_last_device(path):
+    path = Path(path)
+    if not path.exists():
+        return None
+    with path.open(encoding="utf-8") as file:
+        device = json.load(file)
+    if (
+        not isinstance(device, dict)
+        or not isinstance(device.get("address"), str)
+        or not device["address"]
+        or not isinstance(device.get("name"), str)
+        or ("transport" in device and device["transport"] not in TRANSPORTS)
+    ):
+        raise ValueError("Saved last-connected device is invalid.")
+    device.setdefault("transport", "ble")
+    return device
+
+
+def save_last_device(path, address, name, transport="ble"):
+    if transport not in TRANSPORTS:
+        raise ValueError(f"Unknown transport {transport!r}.")
+    _write_json(path, {"address": address, "name": name, "transport": transport})
+
+
 def export_messages(path, messages):
     payload = {
         "exportedAt": datetime.now(timezone.utc).isoformat(),

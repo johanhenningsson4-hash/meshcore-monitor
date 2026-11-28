@@ -6,7 +6,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from meshcore_monitor.storage import (
-    backup_before_clear, export_messages, load_backup, load_messages, load_names, save_messages, save_names,
+    backup_before_clear, export_messages, load_backup, load_last_device, load_messages, load_names,
+    save_last_device, save_messages, save_names,
 )
 
 
@@ -75,3 +76,29 @@ class StorageTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 load_messages(path)
             self.assertEqual(path.read_text(encoding="utf-8"), '{"bad": true}')
+
+    def test_last_device_roundtrip_missing_and_invalid(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "last-device.json"
+            self.assertIsNone(load_last_device(path))
+            save_last_device(path, "AA:BB:CC:DD:EE:FF", "Radio")
+            self.assertEqual(load_last_device(path),
+                              {"address": "AA:BB:CC:DD:EE:FF", "name": "Radio", "transport": "ble"})
+            save_last_device(path, "COM5", "Radio", "serial")
+            self.assertEqual(load_last_device(path), {"address": "COM5", "name": "Radio", "transport": "serial"})
+            with self.assertRaises(ValueError):
+                save_last_device(path, "COM5", "Radio", "usb")
+            path.write_text('{"address": ""}', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_last_device(path)
+            path.write_text('{"address": "AA:BB:CC:DD:EE:FF", "name": 1}', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_last_device(path)
+            path.write_text('{"address": "AA:BB:CC:DD:EE:FF", "name": "Radio", "transport": "usb"}',
+                             encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_last_device(path)
+            # Files saved before transport tracking was added still load, defaulting to "ble".
+            path.write_text('{"address": "AA:BB:CC:DD:EE:FF", "name": "Radio"}', encoding="utf-8")
+            self.assertEqual(load_last_device(path),
+                              {"address": "AA:BB:CC:DD:EE:FF", "name": "Radio", "transport": "ble"})

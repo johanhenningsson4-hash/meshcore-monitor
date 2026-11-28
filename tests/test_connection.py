@@ -1,8 +1,13 @@
 import asyncio
+import queue
 import unittest
+from collections import namedtuple
 from types import SimpleNamespace
+from unittest.mock import patch
 
-from meshcore_monitor.connection import MeshConnection
+import serial
+
+from meshcore_monitor.connection import MeshConnection, SerialClient, list_serial_ports
 
 
 SELF = bytes([5] + [0] * 57)
@@ -297,3 +302,122 @@ class ConnectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(errors)
         task.cancel()
         await task
+
+    async def test_reconnect_has_no_retry_ceiling(self):
+        writes, statuses, errors, clients = [], [], [], []
+        initial_replies = [SELF, bytes([13, 3]), BATTERY, BATTERY, EMPTY]
+
+        def factory(device, disconnected_callback):
+            # Every reconnect attempt after the first (successful) one fails, well past
+            # the old default of 5 retries, to show reconnection no longer gives up.
+            client = FakeClient(device, disconnected_callback, list(initial_replies), writes,
+                                fail_connect=len(clients) >= 1)
+            clients.append(client)
+            return client
+
+        connection = MeshConnection(SimpleNamespace(name="Radio"), lambda p: None,
+                                    lambda *s: statuses.append(s), errors.append,
+                                    client_factory=factory, retry_delay=0.001, max_retry_delay=0.01,
+                                    poll_interval=60)
+        task = asyncio.create_task(connection.run())
+        for _ in range(200):
+            if len(writes) >= 5:
+                break
+            await asyncio.sleep(0.001)
+        clients[0].drop()
+        for _ in range(500):
+            if len(clients) >= 8:
+                break
+            await asyncio.sleep(0.005)
+        self.assertGreaterEqual(len(clients), 8)
+        self.assertFalse(errors)
+        self.assertTrue(any("Reconnecting" in s[1] for s in statuses))
+        task.cancel()
+        await task
+
+
+class FakeSerialPort:
+    """Stands in for `serial.Serial`, feeding bytes pushed by a test to `read()`."""
+
+    def __init__(self, port, baudrate, timeout=None):
+        self.port = port
+        self.baudrate = baudrate
+        self.writes = []
+        self.closed = False
+        self.chunks = queue.Queue()
+
+    def write(self, data):
+        self.writes.append(bytes(data))
+
+    def read(self, size=4096):
+        try:
+            return self.chunks.get(timeout=0.05)
+        except queue.Empty:
+            return b""
+
+    def close(self):
+        self.closed = True
+
+    def push(self, data):
+        self.chunks.put(data)
+
+
+class FailingSerialPort(FakeSerialPort):
+    def read(self, size=4096):
+        raise serial.SerialException("unplugged")
+
+
+class SerialClientTests(unittest.IsolatedAsyncioTestCase):
+    async def test_write_frames_command_and_parses_split_response_frame(self):
+        ports = []
+
+        def factory(port, baudrate, timeout=None):
+            fake = FakeSerialPort(port, baudrate, timeout)
+            ports.append(fake)
+            return fake
+
+        notifications, disconnects = [], []
+        client = SerialClient(SimpleNamespace(address="COM5"), disconnects.append, serial_factory=factory)
+        await client.connect()
+        await client.start_notify(None, lambda _sender, data: notifications.append(data))
+        await client.write_gatt_char(None, bytes([1, 2, 3]), response=True)
+        self.assertEqual(ports[0].writes[0], b">" + bytes([3, 0]) + bytes([1, 2, 3]))
+
+        frame = bytes([ord("<"), 2, 0, 9, 9])
+        ports[0].push(frame[:3])
+        ports[0].push(frame[3:])
+        for _ in range(100):
+            if notifications:
+                break
+            await asyncio.sleep(0.01)
+        self.assertEqual(notifications, [bytes([9, 9])])
+
+        await client.disconnect()
+        self.assertTrue(ports[0].closed)
+        self.assertFalse(disconnects)
+
+    async def test_read_failure_triggers_disconnected_callback(self):
+        def factory(port, baudrate, timeout=None):
+            return FailingSerialPort(port, baudrate, timeout)
+
+        disconnects = []
+        client = SerialClient("COM5", disconnects.append, serial_factory=factory)
+        await client.connect()
+        for _ in range(100):
+            if disconnects:
+                break
+            await asyncio.sleep(0.01)
+        self.assertEqual(disconnects, [client])
+        self.assertFalse(client.is_connected)
+
+
+class ListSerialPortsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_lists_and_sorts_ports_by_description(self):
+        PortInfo = namedtuple("PortInfo", "device description")
+        ports = [PortInfo("COM3", "Zeta"), PortInfo("COM5", "Alpha")]
+        with patch("meshcore_monitor.connection.list_ports.comports", return_value=ports):
+            devices = await list_serial_ports()
+        self.assertEqual([device.name for device in devices], ["Alpha", "Zeta"])
+        self.assertEqual([device.address for device in devices], ["COM5", "COM3"])
+
+

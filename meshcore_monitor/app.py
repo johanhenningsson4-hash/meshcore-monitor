@@ -1,4 +1,4 @@
-"""Tk desktop interface; Bluetooth operations run on a separate asyncio thread."""
+"""Tk desktop interface; Bluetooth/USB-serial operations run on a separate asyncio thread."""
 
 import asyncio
 import concurrent.futures
@@ -9,14 +9,32 @@ import tkinter as tk
 from datetime import datetime
 from tkinter import filedialog, messagebox, ttk
 
-from .connection import MeshConnection, scan_devices
+from .connection import MeshConnection, SerialClient, list_serial_ports, scan_devices
 from .protocol import MAX_MESSAGE_BYTES
 from .storage import (
     MAX_MESSAGES, backup_before_clear, default_path, export_messages, load_messages,
-    load_backup, load_names, save_messages, save_names,
+    load_backup, load_last_device, load_names, save_last_device, save_messages, save_names,
 )
 
 CONTACT_TYPES = {1: "Chat nodes", 2: "Repeaters", 3: "Room servers", 4: "Sensors"}
+TRANSPORT_LABELS = {"ble": "Bluetooth", "serial": "USB serial"}
+TRANSPORT_BY_LABEL = {label: transport for transport, label in TRANSPORT_LABELS.items()}
+
+
+class KnownDevice(str):
+    """A remembered BLE address with a display name, reusable anywhere a scanned
+    device is expected so the last radio can be reconnected without rescanning."""
+
+    def __new__(cls, address, name):
+        return str.__new__(cls, address)
+
+    def __init__(self, address, name):
+        super().__init__()
+        self.name = name
+
+    @property
+    def address(self):
+        return str(self)
 
 
 class MonitorApp:
@@ -28,12 +46,14 @@ class MonitorApp:
         self.events = queue.Queue()
         self.path = default_path()
         self.names_path = self.path.with_name("radio-names.json")
+        self.last_device_path = self.path.with_name("last-device.json")
         self.messages = []
         self.storage_ready = True
         self.names_ready = True
         self.names = {}
         self.radio_id = None
         self.devices = []
+        self.transport = "ble"
         self.connection = None
         self.radio_connection = None
         self.sending = False
@@ -52,10 +72,23 @@ class MonitorApp:
         except (OSError, ValueError) as error:
             self.names_ready = False
             self.notice.set(f"Saved radio names could not be loaded: {error}. Names will not be overwritten.")
+        last_device = None
+        try:
+            last_device = load_last_device(self.last_device_path)
+        except (OSError, ValueError) as error:
+            self.notice.set(f"Saved last-connected device could not be loaded: {error}")
         self.update_contacts()
         self.render()
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.event_timer = self.root.after(100, self._process_events)
+        if last_device is not None:
+            device = KnownDevice(last_device["address"], last_device["name"])
+            self.devices = [device]
+            self.transport = last_device["transport"]
+            self.transport_choice.set(TRANSPORT_LABELS[self.transport])
+            self.device_choice["values"] = [f"{device.name or 'Unnamed device'} ({device.address})"]
+            self.device_choice.current(0)
+            self.connect_to(device)
 
     def _run_loop(self):
         asyncio.set_event_loop(self.loop)
@@ -74,6 +107,11 @@ class MonitorApp:
 
         controls = ttk.Frame(outer)
         controls.pack(fill="x")
+        self.transport_choice = ttk.Combobox(controls, state="readonly", width=12,
+                                             values=list(TRANSPORT_LABELS.values()))
+        self.transport_choice.current(0)
+        self.transport_choice.bind("<<ComboboxSelected>>", lambda _event: self._on_transport_change())
+        self.transport_choice.pack(side="left", padx=(0, 8))
         self.scan_button = ttk.Button(controls, text="Scan for radios", command=self.scan)
         self.scan_button.pack(side="left")
         self.device_choice = ttk.Combobox(controls, state="readonly", width=48)
@@ -215,14 +253,26 @@ class MonitorApp:
 
         asyncio.run_coroutine_threadsafe(send(), self.loop)
 
+    def _on_transport_change(self):
+        self.transport = TRANSPORT_BY_LABEL[self.transport_choice.get()]
+        self.devices = []
+        self.device_choice.set("")
+        self.device_choice["values"] = []
+
     def scan(self):
         self.scan_button.config(state="disabled")
         self.connect_button.config(state="disabled")
-        self.status.set("Scanning for Bluetooth devices (8 seconds)...")
+        self.transport_choice.config(state="disabled")
+        transport = self.transport
+        if transport == "serial":
+            self.status.set("Scanning for USB/serial ports...")
+        else:
+            self.status.set("Scanning for Bluetooth devices (8 seconds)...")
 
         async def run_scan():
             try:
-                self.events.put(("scan", await scan_devices()))
+                devices = await (list_serial_ports() if transport == "serial" else scan_devices())
+                self.events.put(("scan", (transport, devices)))
             except Exception as error:
                 self.events.put(("scan_error", str(error)))
 
@@ -238,7 +288,9 @@ class MonitorApp:
         if index < 0:
             self.notice.set("Scan and select a companion radio first.")
             return
-        device = self.devices[index]
+        self.connect_to(self.devices[index])
+
+    def connect_to(self, device):
         self.battery.set("Battery: --")
         self.radio.set("Radio: --")
         self.firmware.set("Firmware: --")
@@ -247,8 +299,10 @@ class MonitorApp:
         self.state = "connecting"
         self.scan_button.config(state="disabled")
         self.device_choice.config(state="disabled")
+        self.transport_choice.config(state="disabled")
         self.connect_button.config(text="Connecting...", state="disabled")
         self.status.set("Connecting...")
+        transport = self.transport
 
         async def connect():
             def publish(packet):
@@ -259,11 +313,13 @@ class MonitorApp:
                 self.events.put(("packet", (packet, None)))
                 return None
 
+            kwargs = {"client_factory": SerialClient} if transport == "serial" else {}
             connection = MeshConnection(
                 device,
                 publish,
                 lambda status, detail: self.events.put(("status", (status, detail))),
                 lambda error: self.events.put(("error", error)),
+                **kwargs,
             )
             self.radio_connection = connection
             try:
@@ -331,27 +387,32 @@ class MonitorApp:
             while True:
                 event, value = self.events.get_nowait()
                 if event == "scan":
-                    self.devices = value
+                    transport, devices = value
+                    self.devices = devices
                     self.device_choice["values"] = [
-                        f"{device.name or 'Unnamed device'} ({device.address})" for device in value
+                        f"{device.name or 'Unnamed device'} ({device.address})" for device in devices
                     ]
                     self.device_choice.set("")
-                    if value:
+                    if devices:
                         self.device_choice.current(0)
-                    self.status.set(f"Found {len(value)} Bluetooth device(s). Select your companion radio.")
+                    kind = "USB/serial port(s)" if transport == "serial" else "Bluetooth device(s)"
+                    self.status.set(f"Found {len(devices)} {kind}. Select your companion radio.")
                     self.scan_button.config(state="normal")
                     self.connect_button.config(state="normal")
+                    self.transport_choice.config(state="readonly")
                 elif event == "scan_error":
                     self.status.set("Scan failed.")
-                    self.notice.set(f"Bluetooth scan failed: {value}")
+                    self.notice.set(f"Scan failed: {value}")
                     self.scan_button.config(state="normal")
                     self.connect_button.config(state="normal")
+                    self.transport_choice.config(state="readonly")
                 elif event == "status":
                     self.state, detail = value
                     self.status.set(f"{self.state.capitalize()}: {detail}")
                     if self.state == "disconnected":
                         self.scan_button.config(state="normal")
                         self.device_choice.config(state="readonly")
+                        self.transport_choice.config(state="readonly")
                         self.connect_button.config(text="Connect", state="normal")
                         self.send_button.config(state="disabled")
                     elif self.state == "connecting":
@@ -361,8 +422,16 @@ class MonitorApp:
                         self.connect_button.config(text="Disconnect", state="normal")
                         self.send_button.config(state="disabled" if self.sending else "normal")
                         self.refresh_radio_names()
+                        if self.radio_connection is not None:
+                            device = self.radio_connection.device
+                            try:
+                                save_last_device(
+                                    self.last_device_path, device.address, device.name or "", self.transport
+                                )
+                            except OSError as error:
+                                self.notice.set(f"Last-connected device could not be saved: {error}")
                 elif event == "error":
-                    self.notice.set(f"Bluetooth error: {value}")
+                    self.notice.set(f"Connection error: {value}")
                 elif event == "packet":
                     packet, saved = value
                     error = self.on_packet(packet)
@@ -554,7 +623,7 @@ class MonitorApp:
         try:
             future.result(timeout=5)
         except concurrent.futures.TimeoutError:
-            self.notice.set("Bluetooth shutdown timed out.")
+            self.notice.set("Connection shutdown timed out.")
             return
         self.loop.call_soon_threadsafe(self.loop.stop)
         self.thread.join(timeout=5)
