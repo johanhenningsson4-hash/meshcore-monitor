@@ -41,6 +41,13 @@ class StorageTests(unittest.TestCase):
             names = {"radio": {"contacts": {"010203040506": "Alice"}, "channels": {"0": "Public"}}}
             save_names(path, names)
             self.assertEqual(load_names(path), names)
+            names["radio"]["contactList"] = {"ab" * 32: {"name": "", "type": 255}}
+            save_names(path, names)
+            self.assertEqual(load_names(path), names)
+            names["radio"]["contactList"]["ab" * 32]["type"] = "repeater"
+            save_names(path, names)
+            with self.assertRaises(ValueError):
+                load_names(path)
             path.write_text('{"radio": {"contacts": []}}', encoding="utf-8")
             with self.assertRaises(ValueError):
                 load_names(path)

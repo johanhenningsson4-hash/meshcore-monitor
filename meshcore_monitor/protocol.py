@@ -81,7 +81,8 @@ def parse_packet(data):
         return {"type": "contacts_start"}
     if code == 0x03:
         require(132)
-        return {"type": "contact", "publicKey": data[1:33].hex(), "name": _text(data[100:132])}
+        return {"type": "contact", "publicKey": data[1:33].hex(),
+                "contactType": data[33], "name": _text(data[100:132])}
     if code == 0x04:
         require(5)
         return {"type": "contacts_end"}

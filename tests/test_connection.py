@@ -89,16 +89,16 @@ class ConnectionTests(unittest.IsolatedAsyncioTestCase):
     async def test_reads_streamed_contacts_and_all_reported_channels(self):
         prefix = bytes.fromhex("010203040506")
 
-        def contact(key, name):
-            return bytes([3]) + key + bytes(3 + 64) + name.encode().ljust(32, b"\0")
+        def contact(key, name, contact_type):
+            return bytes([3]) + key + bytes([contact_type, 0, 0]) + bytes(64) + name.encode().ljust(32, b"\0")
 
         class NamesClient(FakeClient):
             async def write_gatt_char(self, _uuid, data, response):
                 self.writes.append(data)
                 if data == bytes([4]):
-                    frames = [bytes([2, 3, 0, 0, 0]), contact(prefix + bytes(26), "Alice"),
-                              contact(bytes.fromhex("111213141516") + bytes(26), "Bob"),
-                              contact(bytes.fromhex("111213141516") + bytes([1]) * 26, "Other Bob"),
+                    frames = [bytes([2, 3, 0, 0, 0]), contact(prefix + bytes(26), "Alice", 1),
+                              contact(bytes.fromhex("111213141516") + bytes(26), "Bob", 2),
+                              contact(bytes.fromhex("111213141516") + bytes([1]) * 26, "Other Bob", 3),
                               bytes([4, 0, 0, 0, 0])]
                 else:
                     name = b"Public" if data[1] == 0 else b""
@@ -117,8 +117,15 @@ class ConnectionTests(unittest.IsolatedAsyncioTestCase):
         connection.max_channels = 2
         client.callback = connection._notification
         names = await connection.read_radio_names()
-        self.assertEqual(names, {"radioId": "radio", "contacts": {"010203040506": "Alice"},
-                                 "channels": {"0": "Public"}})
+        self.assertEqual(names, {
+            "radioId": "radio", "contacts": {"010203040506": "Alice"},
+            "contactList": {
+                (prefix + bytes(26)).hex(): {"name": "Alice", "type": 1},
+                (bytes.fromhex("111213141516") + bytes(26)).hex(): {"name": "Bob", "type": 2},
+                (bytes.fromhex("111213141516") + bytes([1]) * 26).hex(): {"name": "Other Bob", "type": 3},
+            },
+            "channels": {"0": "Public"},
+        })
         self.assertEqual(writes, [bytes([4]), bytes([0x1F, 0]), bytes([0x1F, 1])])
         connection.max_channels = None
         names = await connection.read_radio_names()

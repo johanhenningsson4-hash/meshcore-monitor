@@ -16,6 +16,8 @@ from .storage import (
     load_backup, load_names, save_messages, save_names,
 )
 
+CONTACT_TYPES = {1: "Chat nodes", 2: "Repeaters", 3: "Room servers", 4: "Sensors"}
+
 
 class MonitorApp:
     def __init__(self, root):
@@ -50,6 +52,7 @@ class MonitorApp:
         except (OSError, ValueError) as error:
             self.names_ready = False
             self.notice.set(f"Saved radio names could not be loaded: {error}. Names will not be overwritten.")
+        self.update_contacts()
         self.render()
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.event_timer = self.root.after(100, self._process_events)
@@ -109,7 +112,34 @@ class MonitorApp:
         self.send_button.pack(side="left", padx=(8, 0))
         ttk.Label(composer, text=f"Up to {MAX_MESSAGE_BYTES} UTF-8 bytes. Radio acceptance does not confirm delivery.").pack(anchor="w")
 
-        tools = ttk.Frame(outer)
+        notebook = ttk.Notebook(outer)
+        notebook.pack(fill="both", expand=True)
+        activity = ttk.Frame(notebook)
+        contacts = ttk.Frame(notebook, padding=8)
+        notebook.add(activity, text="Recent activity")
+        notebook.add(contacts, text="Contacts")
+
+        contact_radio = ttk.Frame(contacts)
+        contact_radio.pack(fill="x", pady=(0, 8))
+        ttk.Label(contact_radio, text="Radio:").pack(side="left")
+        self.contact_radio = ttk.Combobox(contact_radio, state="readonly")
+        self.contact_radio.pack(side="left", fill="x", expand=True, padx=8)
+        self.contact_radio.bind("<<ComboboxSelected>>", lambda _event: self.render_contacts())
+        self.contacts_hint = tk.StringVar()
+        ttk.Label(contacts, textvariable=self.contacts_hint).pack(anchor="w", pady=(0, 8))
+        contact_table = ttk.Frame(contacts)
+        contact_table.pack(fill="both", expand=True)
+        self.contacts_table = ttk.Treeview(contact_table, columns=("key",), show="tree headings")
+        self.contacts_table.heading("#0", text="Contact / type")
+        self.contacts_table.heading("key", text="Public key")
+        self.contacts_table.column("#0", width=250, minwidth=120)
+        self.contacts_table.column("key", width=560, minwidth=120)
+        contact_scroll = ttk.Scrollbar(contact_table, orient="vertical", command=self.contacts_table.yview)
+        self.contacts_table.configure(yscrollcommand=contact_scroll.set)
+        self.contacts_table.pack(side="left", fill="both", expand=True)
+        contact_scroll.pack(side="right", fill="y")
+
+        tools = ttk.Frame(activity)
         tools.pack(fill="x")
         ttk.Label(tools, text="Recent activity", font=("TkDefaultFont", 13, "bold")).pack(side="left")
         self.count = tk.StringVar()
@@ -117,7 +147,7 @@ class MonitorApp:
         ttk.Button(tools, text="Clear history", command=self.clear).pack(side="right")
         ttk.Button(tools, text="Restore backup", command=self.restore).pack(side="right", padx=(8, 0))
         ttk.Button(tools, text="Export JSON", command=self.export).pack(side="right", padx=8)
-        filters = ttk.Frame(outer)
+        filters = ttk.Frame(activity)
         filters.pack(fill="x", pady=8)
         ttk.Label(filters, text="Search:").pack(side="left")
         self.search = tk.StringVar()
@@ -128,7 +158,7 @@ class MonitorApp:
         self.filter.current(0)
         self.filter.pack(side="left")
         self.filter.bind("<<ComboboxSelected>>", lambda _event: self.render())
-        table_frame = ttk.Frame(outer)
+        table_frame = ttk.Frame(activity)
         table_frame.pack(fill="both", expand=True)
         self.table = ttk.Treeview(table_frame, columns=("time", "sender", "message"), show="headings")
         for column, title, width in (("time", "Time", 150), ("sender", "Sender", 150), ("message", "Message", 500)):
@@ -267,6 +297,35 @@ class MonitorApp:
     def update_destinations(self):
         self.destination_choice["values"] = list(self.destination_values())
 
+    def update_contacts(self, preferred_radio=None):
+        radios = sorted(self.names)
+        selected = preferred_radio if preferred_radio in self.names else self.contact_radio.get()
+        self.contact_radio["values"] = radios
+        self.contact_radio.set(selected if selected in self.names else (radios[0] if radios else ""))
+        self.render_contacts()
+
+    def render_contacts(self):
+        self.contacts_table.delete(*self.contacts_table.get_children())
+        data = self.names.get(self.contact_radio.get())
+        if data is None:
+            self.contacts_hint.set("Connect to a radio to load contacts.")
+            return
+        if "contactList" not in data:
+            self.contacts_hint.set("Reconnect to this radio to load contact types.")
+            return
+        contacts = data["contactList"]
+        self.contacts_hint.set(f"{len(contacts)} contact(s).")
+        groups = {}
+        for key, contact in contacts.items():
+            label = CONTACT_TYPES.get(contact["type"], "Unknown type")
+            groups.setdefault(label, []).append((contact["name"], key))
+        for label in (*CONTACT_TYPES.values(), "Unknown type"):
+            if label not in groups:
+                continue
+            group = self.contacts_table.insert("", "end", text=f"{label} ({len(groups[label])})", open=True)
+            for name, key in sorted(groups[label], key=lambda item: (item[0].casefold(), item[1])):
+                self.contacts_table.insert(group, "end", text=name or "(Unnamed)", values=(key,))
+
     def _process_events(self):
         try:
             while True:
@@ -319,7 +378,8 @@ class MonitorApp:
                     self.notice.set(f"Could not load radio names: {value}")
                 elif event == "names":
                     radio_id = value["radioId"]
-                    self.names[radio_id] = {"contacts": value["contacts"], "channels": value["channels"]}
+                    self.names[radio_id] = {"contacts": value["contacts"], "contactList": value["contactList"],
+                                            "channels": value["channels"]}
                     warning = value.get("warning", "")
                     if self.names_ready:
                         try:
@@ -329,6 +389,7 @@ class MonitorApp:
                     if warning:
                         self.notice.set(warning)
                     self.update_destinations()
+                    self.update_contacts(radio_id)
                     self.render()
                 elif event == "send_error":
                     self.sending = False

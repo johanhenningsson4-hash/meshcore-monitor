@@ -7,9 +7,9 @@ from meshcore_monitor import protocol
 class ProtocolTests(unittest.TestCase):
     def test_radio_contacts_and_channels(self):
         key = bytes(range(32))
-        contact = bytes([3]) + key + bytes(3 + 64) + b"Alice\0" + bytes(26)
+        contact = bytes([3]) + key + bytes([2, 0, 0]) + bytes(64) + b"Alice\0" + bytes(26)
         self.assertEqual(protocol.parse_packet(contact),
-                         {"type": "contact", "publicKey": key.hex(), "name": "Alice"})
+                         {"type": "contact", "publicKey": key.hex(), "contactType": 2, "name": "Alice"})
         channel = bytes([0x12, 4]) + b"Local\0" + bytes(26) + b"secret-secret-00"
         self.assertEqual(protocol.parse_packet(channel), {"type": "channel", "index": 4, "name": "Local"})
         self.assertEqual(protocol.parse_packet(bytes([13, 3, 0, 40]))["maxChannels"], 40)

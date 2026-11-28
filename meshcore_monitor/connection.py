@@ -147,8 +147,12 @@ class MeshConnection:
                     raise ConnectionError("Device disconnected while loading names.")
                 packet = await self._request(protocol.CONTACTS, (), contacts=True, timeout=60)
             contacts = {}
+            contact_list = {}
             ambiguous = set()
             for contact in packet["contacts"]:
+                contact_list[contact["publicKey"]] = {
+                    "name": contact["name"], "type": contact["contactType"]
+                }
                 prefix = contact["publicKey"][:12]
                 if prefix in contacts:
                     ambiguous.add(prefix)
@@ -158,7 +162,7 @@ class MeshConnection:
                 del contacts[prefix]
             channels = {}
             if self.max_channels is None:
-                return {"radioId": radio_id, "contacts": contacts, "channels": channels,
+                return {"radioId": radio_id, "contacts": contacts, "contactList": contact_list, "channels": channels,
                         "warning": "Radio did not report its channel count; channel names are unavailable."}
             for index in range(self.max_channels):
                 if not self.ready or self.client is not client:
@@ -168,7 +172,7 @@ class MeshConnection:
                     raise ValueError("Radio returned a different channel than requested.")
                 if channel["name"]:
                     channels[str(index)] = channel["name"]
-            return {"radioId": radio_id, "contacts": contacts, "channels": channels}
+            return {"radioId": radio_id, "contacts": contacts, "contactList": contact_list, "channels": channels}
         except DeviceRejectedError:
             raise
         except Exception as error:

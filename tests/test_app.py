@@ -10,6 +10,76 @@ from meshcore_monitor.app import MonitorApp
 
 
 class AppTests(unittest.TestCase):
+    def test_contacts_grouped_by_type_and_cached_radio_selection(self):
+        try:
+            root = tk.Tk()
+        except tk.TclError as error:
+            self.skipTest(f"Tk display unavailable: {error}")
+        root.withdraw()
+        with tempfile.TemporaryDirectory() as directory:
+            with patch("meshcore_monitor.app.default_path", return_value=Path(directory) / "activity.json"):
+                app = MonitorApp(root)
+                try:
+                    app.names = {
+                        "old": {"contacts": {"01": "Old"}, "channels": {}},
+                        "radio": {"contacts": {}, "channels": {}, "contactList": {
+                            "a" * 64: {"name": "Zed", "type": 2},
+                            "b" * 64: {"name": "", "type": 2},
+                            "c" * 64: {"name": "Alice", "type": 1},
+                            "d" * 64: {"name": "Mystery", "type": 99},
+                            "e" * 64: {"name": "Room", "type": 3},
+                            "f" * 64: {"name": "Sensor", "type": 4},
+                        }},
+                    }
+                    app.update_contacts("radio")
+                    groups = app.contacts_table.get_children()
+                    self.assertEqual([app.contacts_table.item(group, "text") for group in groups],
+                                     ["Chat nodes (1)", "Repeaters (2)", "Room servers (1)",
+                                      "Sensors (1)", "Unknown type (1)"])
+                    repeaters = app.contacts_table.get_children(groups[1])
+                    self.assertEqual([app.contacts_table.item(row, "text") for row in repeaters],
+                                     ["(Unnamed)", "Zed"])
+                    self.assertEqual(app.contacts_table.item(repeaters[1], "values"), ("a" * 64,))
+                    app.contact_radio.set("old")
+                    app.render_contacts()
+                    self.assertEqual(app.contacts_table.get_children(), ())
+                    self.assertIn("Reconnect", app.contacts_hint.get())
+                finally:
+                    app.close()
+
+    def test_radio_contacts_persist_and_display_after_restart(self):
+        try:
+            root = tk.Tk()
+        except tk.TclError as error:
+            self.skipTest(f"Tk display unavailable: {error}")
+        root.withdraw()
+        with tempfile.TemporaryDirectory() as directory:
+            with patch("meshcore_monitor.app.default_path", return_value=Path(directory) / "activity.json"):
+                app = MonitorApp(root)
+                try:
+                    app.events.put(("names", {
+                        "radioId": "radio", "contacts": {"01" * 6: "Repeater"},
+                        "contactList": {"01" * 32: {"name": "Repeater", "type": 2}}, "channels": {},
+                    }))
+                    deadline = time.monotonic() + 2
+                    while not app.names and time.monotonic() < deadline:
+                        root.update()
+                        time.sleep(0.01)
+                    self.assertEqual(app.contacts_hint.get(), "1 contact(s).")
+                finally:
+                    app.close()
+                root = tk.Tk()
+                root.withdraw()
+                restored = MonitorApp(root)
+                try:
+                    self.assertEqual(restored.contact_radio.get(), "radio")
+                    group, = restored.contacts_table.get_children()
+                    self.assertEqual(restored.contacts_table.item(group, "text"), "Repeaters (1)")
+                    contact, = restored.contacts_table.get_children(group)
+                    self.assertEqual(restored.contacts_table.item(contact, "values"), ("01" * 32,))
+                finally:
+                    restored.close()
+
     def test_backup_failure_prevents_clear_and_radio_names_are_scoped(self):
         try:
             root = tk.Tk()

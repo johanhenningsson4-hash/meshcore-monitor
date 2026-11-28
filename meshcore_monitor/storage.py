@@ -115,6 +115,14 @@ def load_names(path):
         and all(isinstance(data.get(kind), dict) and all(
             isinstance(key, str) and isinstance(name, str) for key, name in data[kind].items()
         ) for kind in ("contacts", "channels"))
+        and ("contactList" not in data or (
+            isinstance(data["contactList"], dict) and all(
+                isinstance(key, str) and isinstance(contact, dict)
+                and isinstance(contact.get("name"), str)
+                and type(contact.get("type")) is int and 0 <= contact["type"] <= 255
+                for key, contact in data["contactList"].items()
+            )
+        ))
         for radio, data in names.items()
     ):
         raise ValueError("Saved radio names are invalid.")
